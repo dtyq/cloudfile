@@ -457,7 +457,7 @@ class FilesystemProxy extends Filesystem
     {
         $options = $this->mergeOptions($options);
         $credentialPolicy->setSts(true);
-        $credential = $this->getUploadTemporaryCredential($credentialPolicy, $options);
+        $credential = $this->getUploadTemporaryCredential($credentialPolicy, $this->withoutObjectOptions($options));
         $this->getSimpleUploadInstance($this->adapterName)->createObjectByCredential($credential, $objectKey, $options);
     }
 
@@ -674,6 +674,27 @@ class FilesystemProxy extends Filesystem
     private function mergeOptions(array $options = []): array
     {
         return array_replace($this->options, $options);
+    }
+
+    /**
+     * 去掉只描述「要建的那个对象」的选项，剩下的才参与取凭证和凭证缓存键。
+     *
+     * 凭证只由凭证策略（目录、有效期、STS）和请求选项（组织、内网地址等）决定；
+     * 对象内容、元数据等若进入缓存键，同一目录范围内连续建对象就永远取不到缓存。
+     * 例：新建项目先后建话题根目录和项目工作目录，目录元数据带 microtime 时间戳，
+     * 两次缓存键不同，于是各请求一次凭证接口。
+     */
+    private function withoutObjectOptions(array $options): array
+    {
+        return array_diff_key($options, array_flip([
+            'content',
+            'content_type',
+            'content_disposition',
+            'metadata',
+            'is_folder',
+            'storage_class',
+            'download_name',
+        ]));
     }
 
     /**
