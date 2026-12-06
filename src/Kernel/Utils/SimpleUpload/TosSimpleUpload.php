@@ -44,7 +44,24 @@ use Tos\TosClient;
 
 class TosSimpleUpload extends SimpleUpload
 {
+    /**
+     * 同时保留的 TOS 客户端上限。一个客户端对应一组临时凭证（按目录签发、约一小时轮换），
+     * 超过上限时丢掉最久没用的，只是下次对那组凭证重新建连接。
+     */
+    private const TOS_CLIENT_CACHE_LIMIT = 32;
+
     private TOSImageProcessor $imageProcessor;
+
+    /**
+     * 按 SDK 配置（含临时凭证）复用的 TOS 客户端，键是配置的哈希，最近用过的排在最后。
+     *
+     * 每个 TosClient 自带一个 Guzzle 客户端，连接跟着它保持。每次调用都新建客户端，
+     * 每次调用就都要重新建 TCP、TLS 连接，对象存储对新连接上的第一个请求也明显更慢，
+     * 单次调用耗时会是复用连接时的数倍。TosClient 只在构造时设置状态，可以被并发的协程共用。
+     *
+     * @var array<string, TosClient>
+     */
+    private array $tosClients = [];
 
     public function __construct(SdkBase $sdkContainer)
     {
@@ -178,7 +195,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // 创建TOS官方SDK客户端
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // 构建文件路径
             $dir = '';
@@ -268,7 +285,7 @@ class TosSimpleUpload extends SimpleUpload
         $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
         // 创建TOS官方SDK客户端
-        $tosClient = new TosClient($sdkConfig);
+        $tosClient = $this->tosClientFor($sdkConfig);
 
         // 计算分片信息
         $chunkUploadFile->calculateChunks();
@@ -376,7 +393,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Prepare list objects input
             $listInput = new ListObjectsInput($sdkConfig['bucket']);
@@ -483,7 +500,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Create delete object input
             $deleteInput = new DeleteObjectInput($sdkConfig['bucket'], $objectKey);
@@ -551,7 +568,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Set source bucket and key
             $sourceBucket = $options['source_bucket'] ?? $sdkConfig['bucket'];
@@ -660,7 +677,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Create head object input
             $headInput = new HeadObjectInput($sdkConfig['bucket'], $objectKey);
@@ -750,7 +767,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Determine content based on object type
             $content = '';
@@ -856,7 +873,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Set expiration time (default 1 hour)
             $expires = $options['expires'] ?? 3600;
@@ -998,7 +1015,7 @@ class TosSimpleUpload extends SimpleUpload
     public function setTagsByCredential(array $credential, array $paths, array $tags, array $options = []): void
     {
         $config = $this->convertCredentialToSdkConfig($credential);
-        $client = $this->createTosClient($config);
+        $client = $this->tosClientFor($config);
         $items = array_map(static fn (array $tag) => new Tag($tag['key'], $tag['value']), $tags);
         foreach ($paths as $path) {
             if ($tags === []) {
@@ -1024,7 +1041,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = $this->createTosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             // Validate input
             if (empty($objectKeys)) {
@@ -1152,7 +1169,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->tosClientFor($sdkConfig);
 
             $this->sdkContainer->getLogger()->info('TOS setHeadObjectByCredential request', [
                 'bucket' => $sdkConfig['bucket'],
@@ -1248,6 +1265,25 @@ class TosSimpleUpload extends SimpleUpload
     protected function createTosClient(array $config): TosClient
     {
         return new TosClient($config);
+    }
+
+    /**
+     * 取同一组 SDK 配置的 TOS 客户端：用过就复用，保住已建立的连接；没有就新建。
+     * 凭证轮换后配置不同，自然得到新客户端；旧的按最久未用淘汰。
+     */
+    protected function tosClientFor(array $config): TosClient
+    {
+        // 配置里有密钥，只用哈希做键，不保存原文。
+        $key = hash('sha256', serialize($config));
+        if (isset($this->tosClients[$key])) {
+            $client = $this->tosClients[$key];
+            unset($this->tosClients[$key]);
+            return $this->tosClients[$key] = $client;
+        }
+        if (count($this->tosClients) >= self::TOS_CLIENT_CACHE_LIMIT) {
+            unset($this->tosClients[array_key_first($this->tosClients)]);
+        }
+        return $this->tosClients[$key] = $this->createTosClient($config);
     }
 
     /**
