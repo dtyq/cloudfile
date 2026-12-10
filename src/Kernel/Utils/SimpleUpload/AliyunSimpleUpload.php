@@ -16,14 +16,20 @@ use Dtyq\CloudFile\Kernel\Struct\ImageProcessOptions;
 use Dtyq\CloudFile\Kernel\Struct\UploadFile;
 use Dtyq\CloudFile\Kernel\Utils\CurlHelper;
 use Dtyq\CloudFile\Kernel\Utils\EasyFileTools;
+use AlibabaCloud\Oss\V2\Client as OssClient;
+use AlibabaCloud\Oss\V2\Config as OssConfig;
+use AlibabaCloud\Oss\V2\Credentials\StaticCredentialsProvider;
+use AlibabaCloud\Oss\V2\Exception\OperationException;
+use AlibabaCloud\Oss\V2\Exception\ServiceException;
+use AlibabaCloud\Oss\V2\Models;
+use DateInterval;
+use DateTimeInterface;
+use DateTimeZone;
 use Dtyq\CloudFile\Kernel\Utils\MimeTypes;
+use Dtyq\CloudFile\Kernel\Utils\SharedHttpHandler;
 use Dtyq\CloudFile\Kernel\Utils\SimpleUpload;
 use Dtyq\SdkBase\SdkBase;
-use OSS\Core\OssException;
-use OSS\Credentials\StaticCredentialsProvider;
-use OSS\Model\Tag;
-use OSS\Model\TaggingConfig;
-use OSS\OssClient;
+use GuzzleHttp\Psr7\Utils as Psr7Utils;
 use Throwable;
 
 class AliyunSimpleUpload extends SimpleUpload
@@ -133,38 +139,37 @@ class AliyunSimpleUpload extends SimpleUpload
                 'chunk_size' => $chunkUploadFile->getChunkConfig()->getChunkSize(),
             ]);
 
-            // Configure chunk upload options
-            $options = [
-                OssClient::OSS_CONTENT_TYPE => $chunkUploadFile->getMimeType() ?: 'application/octet-stream',
-                // Set chunk size
-                OssClient::OSS_PART_SIZE => $chunkUploadFile->getChunkConfig()->getChunkSize(),
-                // Enable MD5 verification
-                OssClient::OSS_CHECK_MD5 => true,
-            ];
-
-            // Use official SDK's multiuploadFile method to handle chunk upload automatically
-            $ossClient->multiuploadFile($bucket, $key, $filePath, $options);
+            // 官方 SDK 的分片上传器按分片大小切分、上传并合并；完整性由 SDK 默认开启的 CRC64 校验保证
+            // （旧版 SDK 这里用的是逐片 MD5 校验）。
+            $request = new Models\PutObjectRequest(
+                bucket: $bucket,
+                key: $key,
+                contentType: $chunkUploadFile->getMimeType() ?: 'application/octet-stream',
+            );
+            $ossClient->newUploader(['part_size' => $chunkUploadFile->getChunkConfig()->getChunkSize()])
+                ->uploadFile($request, $filePath);
 
             $this->sdkContainer->getLogger()->info('chunk_upload_success', [
                 'key' => $key,
                 'file_size' => $chunkUploadFile->getSize(),
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
             // OSS SDK exception
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('chunk_upload_failed', [
                 'key' => $key,
                 'bucket' => $bucket,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
 
             throw ChunkUploadException::createInitFailed(
                 sprintf(
                     'OSS SDK error: %s (ErrorCode: %s, RequestId: %s)',
                     $exception->getMessage(),
-                    $exception->getErrorCode(),
-                    $exception->getRequestId()
+                    $service?->getErrorCode(),
+                    $service?->getRequestId()
                 ),
                 '',
                 $exception
@@ -269,54 +274,42 @@ class AliyunSimpleUpload extends SimpleUpload
             // Create OSS SDK client
             $ossClient = $this->createOssClient($sdkConfig);
 
-            // Prepare list options
-            $listOptions = [
-                OssClient::OSS_PREFIX => $prefix,
-                OssClient::OSS_MAX_KEYS => min($options['max-keys'] ?? 1000, 1000),
-            ];
-
-            // Set marker for pagination
-            if (isset($options['marker'])) {
-                $listOptions[OssClient::OSS_MARKER] = $options['marker'];
-            }
-
-            // Set delimiter
-            if (isset($options['delimiter'])) {
-                $listOptions[OssClient::OSS_DELIMITER] = $options['delimiter'];
-            }
-
             // Execute list objects
-            $listInfo = $ossClient->listObjects($sdkConfig['bucket'], $listOptions);
+            $listInfo = $ossClient->listObjects(new Models\ListObjectsRequest(
+                bucket: $sdkConfig['bucket'],
+                delimiter: $options['delimiter'] ?? null,
+                marker: $options['marker'] ?? null,
+                maxKeys: (int) min($options['max-keys'] ?? 1000, 1000),
+                prefix: $prefix,
+            ));
 
             // Format response
             $objects = [];
-            foreach ($listInfo->getObjectList() as $objectInfo) {
+            foreach ($listInfo->contents ?? [] as $objectInfo) {
                 $objects[] = [
-                    'key' => $objectInfo->getKey(),
-                    'size' => $objectInfo->getSize(),
-                    'last_modified' => $objectInfo->getLastModified(),
-                    'etag' => $objectInfo->getETag(),
-                    'storage_class' => $objectInfo->getStorageClass(),
+                    'key' => $objectInfo->key,
+                    'size' => $objectInfo->size,
+                    'last_modified' => $this->formatListTime($objectInfo->lastModified),
+                    'etag' => $objectInfo->etag,
+                    'storage_class' => $objectInfo->storageClass,
                 ];
             }
 
             $result = [
                 'name' => $sdkConfig['bucket'],
-                'prefix' => $listInfo->getPrefix(),
-                'marker' => $listInfo->getMarker(),
-                'max_keys' => $listInfo->getMaxKeys(),
-                'next_marker' => $listInfo->getNextMarker(),
+                'prefix' => $listInfo->prefix,
+                'marker' => $listInfo->marker,
+                'max_keys' => $listInfo->maxKeys,
+                'next_marker' => $listInfo->nextMarker,
                 'objects' => $objects,
                 'common_prefixes' => [],
             ];
 
             // Add common prefixes if available
-            if ($listInfo->getPrefixList()) {
-                foreach ($listInfo->getPrefixList() as $prefixInfo) {
-                    $result['common_prefixes'][] = [
-                        'prefix' => $prefixInfo->getPrefix(),
-                    ];
-                }
+            foreach ($listInfo->commonPrefixes ?? [] as $prefixInfo) {
+                $result['common_prefixes'][] = [
+                    'prefix' => $prefixInfo->prefix,
+                ];
             }
 
             $this->sdkContainer->getLogger()->info('list_objects_success', [
@@ -326,13 +319,14 @@ class AliyunSimpleUpload extends SimpleUpload
             ]);
 
             return $result;
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('list_objects_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'prefix' => $prefix,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -362,19 +356,20 @@ class AliyunSimpleUpload extends SimpleUpload
             $ossClient = $this->createOssClient($sdkConfig);
 
             // Execute delete object
-            $ossClient->deleteObject($sdkConfig['bucket'], $objectKey);
+            $ossClient->deleteObject(new Models\DeleteObjectRequest(bucket: $sdkConfig['bucket'], key: $objectKey));
 
             $this->sdkContainer->getLogger()->info('delete_object_success', [
                 'bucket' => $sdkConfig['bucket'],
                 'object_key' => $objectKey,
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('delete_object_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_key' => $objectKey,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -407,8 +402,12 @@ class AliyunSimpleUpload extends SimpleUpload
             // Set source bucket and key
             $sourceBucket = $options['source_bucket'] ?? $sdkConfig['bucket'];
 
-            // Prepare copy options
-            $copyOptions = [];
+            $request = new Models\CopyObjectRequest(
+                bucket: $sdkConfig['bucket'],
+                key: $destinationKey,
+                sourceBucket: $sourceBucket,
+                sourceKey: $sourceKey,
+            );
 
             // For OSS, when we need to change metadata, we use REPLACE directive
             $needsReplace = isset($options['content_type'])
@@ -417,35 +416,32 @@ class AliyunSimpleUpload extends SimpleUpload
                           || isset($options['storage_class']);
 
             if ($needsReplace) {
-                $copyOptions[OssClient::OSS_HEADERS]['x-oss-metadata-directive'] = 'REPLACE';
+                $request->metadataDirective = 'REPLACE';
 
                 // Set content type if provided
                 if (isset($options['content_type'])) {
-                    $copyOptions[OssClient::OSS_CONTENT_TYPE] = $options['content_type'];
+                    $request->contentType = $options['content_type'];
                 }
 
                 // Set Content-Disposition for download filename
                 if (isset($options['download_name'])) {
                     $downloadName = $options['download_name'];
-                    $contentDisposition = 'attachment; filename="' . addslashes($downloadName) . '"';
-                    $copyOptions[OssClient::OSS_HEADERS]['Content-Disposition'] = $contentDisposition;
+                    $request->contentDisposition = 'attachment; filename="' . addslashes($downloadName) . '"';
                 }
 
-                // Set custom metadata if provided
+                // Set custom metadata if provided (sent as x-oss-meta-* headers)
                 if (isset($options['metadata']) && is_array($options['metadata'])) {
-                    foreach ($options['metadata'] as $key => $value) {
-                        $copyOptions[OssClient::OSS_HEADERS]['x-oss-meta-' . $key] = $value;
-                    }
+                    $request->metadata = array_map('strval', $options['metadata']);
                 }
 
                 // Set storage class if provided
                 if (isset($options['storage_class'])) {
-                    $copyOptions[OssClient::OSS_HEADERS]['x-oss-storage-class'] = $options['storage_class'];
+                    $request->storageClass = $options['storage_class'];
                 }
             }
 
             // Execute copy object
-            $ossClient->copyObject($sourceBucket, $sourceKey, $sdkConfig['bucket'], $destinationKey, $copyOptions);
+            $ossClient->copyObject($request);
 
             $this->sdkContainer->getLogger()->info('copy_object_success', [
                 'source_bucket' => $sourceBucket,
@@ -453,14 +449,15 @@ class AliyunSimpleUpload extends SimpleUpload
                 'destination_bucket' => $sdkConfig['bucket'],
                 'destination_key' => $destinationKey,
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('copy_object_error', [
                 'source_key' => $sourceKey,
                 'destination_key' => $destinationKey,
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -492,29 +489,26 @@ class AliyunSimpleUpload extends SimpleUpload
             // Create OSS SDK client
             $ossClient = $this->createOssClient($sdkConfig);
 
-            // Execute get object meta
-            $objectMeta = $ossClient->getObjectMeta($sdkConfig['bucket'], $objectKey);
+            // Execute head object（旧版 SDK 的 getObjectMeta 发的也是 HEAD，返回全部响应头）
+            $objectMeta = $ossClient->headObject(new Models\HeadObjectRequest(bucket: $sdkConfig['bucket'], key: $objectKey));
 
             // Format response
             $metadata = [
-                'content_length' => (int) ($objectMeta['content-length'] ?? 0),
-                'content_type' => $objectMeta['content-type'] ?? '',
-                'etag' => $objectMeta['etag'] ?? '',
-                'last_modified' => isset($objectMeta['last-modified']) ? strtotime($objectMeta['last-modified']) : null,
-                'version_id' => $objectMeta['x-oss-version-id'] ?? null,
-                'storage_class' => $objectMeta['x-oss-storage-class'] ?? null,
-                'content_disposition' => $objectMeta['content-disposition'] ?? null,
-                'content_encoding' => $objectMeta['content-encoding'] ?? null,
-                'expires' => $objectMeta['expires'] ?? null,
+                'content_length' => (int) ($objectMeta->contentLength ?? 0),
+                'content_type' => $objectMeta->contentType ?? '',
+                'etag' => $objectMeta->etag ?? '',
+                'last_modified' => $objectMeta->lastModified?->getTimestamp(),
+                'version_id' => $objectMeta->versionId,
+                'storage_class' => $objectMeta->storageClass,
+                'content_disposition' => $objectMeta->contentDisposition,
+                'content_encoding' => $objectMeta->contentEncoding,
+                'expires' => $objectMeta->expires,
                 'meta' => [],
             ];
 
-            // Extract custom metadata
-            foreach ($objectMeta as $key => $value) {
-                if (strpos($key, 'x-oss-meta-') === 0) {
-                    $metaKey = substr($key, 11); // Remove 'x-oss-meta-' prefix
-                    $metadata['meta'][$metaKey] = $value;
-                }
+            // Extract custom metadata（SDK 已去掉 x-oss-meta- 前缀；键名按旧版统一小写）
+            foreach ($objectMeta->metadata ?? [] as $key => $value) {
+                $metadata['meta'][strtolower((string) $key)] = is_array($value) ? (string) reset($value) : (string) $value;
             }
 
             $this->sdkContainer->getLogger()->info('head_object_success', [
@@ -525,19 +519,20 @@ class AliyunSimpleUpload extends SimpleUpload
             ]);
 
             return $metadata;
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('head_object_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_key' => $objectKey,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
-                'http_status' => $exception->getHTTPStatus(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
+                'http_status' => $service?->getStatusCode(),
             ]);
 
             // If object not found, throw specific exception
             // OSS returns 404 status code for missing objects
-            if ($exception->getHTTPStatus() == 404 || $exception->getHTTPStatus() === '404') {
+            if ((int) $service?->getStatusCode() === 404) {
                 throw new CloudFileException('Object not found: ' . $objectKey, 404, $exception);
             }
 
@@ -579,41 +574,33 @@ class AliyunSimpleUpload extends SimpleUpload
                 $content = '';
             }
 
-            // Prepare put options
-            $putOptions = [];
-
             // Set content type
             if (isset($options['content_type'])) {
-                $putOptions[OssClient::OSS_CONTENT_TYPE] = $options['content_type'];
+                $contentType = $options['content_type'];
             } elseif ($isFolder) {
                 // For folders, use a specific content type
-                $putOptions[OssClient::OSS_CONTENT_TYPE] = 'application/x-directory';
+                $contentType = 'application/x-directory';
             } else {
                 // For files, try to determine content type from extension
                 $extension = pathinfo($objectKey, PATHINFO_EXTENSION);
                 $contentType = MimeTypes::getMimeType($extension);
-                $putOptions[OssClient::OSS_CONTENT_TYPE] = $contentType;
             }
 
-            // Set storage class if provided
-            if (isset($options['storage_class'])) {
-                $putOptions[OssClient::OSS_HEADERS]['x-oss-storage-class'] = $options['storage_class'];
-            }
-
-            // Set custom metadata if provided
-            if (isset($options['metadata']) && is_array($options['metadata'])) {
-                foreach ($options['metadata'] as $key => $value) {
-                    $putOptions[OssClient::OSS_HEADERS]['x-oss-meta-' . $key] = $value;
-                }
-            }
-
-            // Set Content-Disposition if provided
-            if (isset($options['content_disposition'])) {
-                $putOptions[OssClient::OSS_HEADERS]['Content-Disposition'] = $options['content_disposition'];
-            }
+            $request = new Models\PutObjectRequest(
+                bucket: $sdkConfig['bucket'],
+                key: $objectKey,
+                // Set storage class if provided
+                storageClass: $options['storage_class'] ?? null,
+                // Set custom metadata if provided (sent as x-oss-meta-* headers)
+                metadata: isset($options['metadata']) && is_array($options['metadata']) ? array_map('strval', $options['metadata']) : null,
+                // Set Content-Disposition if provided
+                contentDisposition: $options['content_disposition'] ?? null,
+                contentType: $contentType,
+                body: Psr7Utils::streamFor($content),
+            );
 
             // Execute put object
-            $ossClient->putObject($sdkConfig['bucket'], $objectKey, $content, $putOptions);
+            $ossClient->putObject($request);
 
             $this->sdkContainer->getLogger()->info('create_object_success', [
                 'bucket' => $sdkConfig['bucket'],
@@ -621,13 +608,14 @@ class AliyunSimpleUpload extends SimpleUpload
                 'object_type' => $isFolder ? 'folder' : 'file',
                 'content_length' => strlen($content),
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('create_object_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_key' => $objectKey,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -717,7 +705,15 @@ class AliyunSimpleUpload extends SimpleUpload
             }
 
             // Generate signed URL - pass relative seconds, not absolute timestamp
-            $signedUrl = $ossClient->signUrl($sdkConfig['bucket'], $objectKey, $expires, $method, $signedUrlOptions);
+            // 上面整理出的查询参数原样作为请求参数参与签名，和旧版 signUrl 的 options 一致。
+            $requestOptions = ['parameters' => array_map('strval', $signedUrlOptions)];
+            $request = match ($method) {
+                'GET' => new Models\GetObjectRequest(bucket: $sdkConfig['bucket'], key: $objectKey, options: $requestOptions),
+                'HEAD' => new Models\HeadObjectRequest(bucket: $sdkConfig['bucket'], key: $objectKey, options: $requestOptions),
+                'PUT' => new Models\PutObjectRequest(bucket: $sdkConfig['bucket'], key: $objectKey, options: $requestOptions),
+                default => throw new CloudFileException('Unsupported pre-signed URL method for OSS: ' . $method),
+            };
+            $signedUrl = $ossClient->presign($request, ['expires' => new DateInterval('PT' . (int) $expires . 'S')])->url;
 
             $this->sdkContainer->getLogger()->info('get_presigned_url_success', [
                 'bucket' => $sdkConfig['bucket'],
@@ -728,13 +724,14 @@ class AliyunSimpleUpload extends SimpleUpload
             ]);
 
             return $signedUrl;
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('get_presigned_url_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_key' => $objectKey,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -754,15 +751,15 @@ class AliyunSimpleUpload extends SimpleUpload
     {
         $config = $this->convertCredentialToSdkConfig($credential);
         $client = $this->createOssClient($config);
-        $tagging = new TaggingConfig();
-        foreach ($tags as $tag) {
-            $tagging->addTag(new Tag($tag['key'], $tag['value']));
-        }
+        $tagging = new Models\Tagging(new Models\TagSet(array_map(
+            static fn (array $tag): Models\Tag => new Models\Tag((string) $tag['key'], (string) $tag['value']),
+            $tags
+        )));
         foreach ($paths as $path) {
             if ($tags === []) {
-                $client->deleteObjectTagging($config['bucket'], $path);
+                $client->deleteObjectTagging(new Models\DeleteObjectTaggingRequest(bucket: $config['bucket'], key: $path));
             } else {
-                $client->putObjectTagging($config['bucket'], $path, $tagging);
+                $client->putObjectTagging(new Models\PutObjectTaggingRequest(bucket: $config['bucket'], key: $path, tagging: $tagging));
             }
         }
     }
@@ -808,12 +805,16 @@ class AliyunSimpleUpload extends SimpleUpload
                 ]);
 
                 // Execute batch delete using Aliyun OSS deleteObjects method
-                $deleteResult = $ossClient->deleteObjects($sdkConfig['bucket'], $chunk, ['quiet' => false]);
+                $deleteResult = $ossClient->deleteMultipleObjects(new Models\DeleteMultipleObjectsRequest(
+                    bucket: $sdkConfig['bucket'],
+                    objects: array_map(static fn (string $key): Models\DeleteObject => new Models\DeleteObject(key: $key), $chunk),
+                    quiet: false,
+                ));
 
                 // 仅记录云端响应明确确认的成功项，不能按请求清单推断全部成功。
-                foreach ($deleteResult as $objectKey) {
+                foreach ($deleteResult->deletedObjects ?? [] as $deletedObject) {
                     $allDeleted[] = [
-                        'key' => (string) $objectKey,
+                        'key' => (string) $deletedObject->key,
                         'version_id' => null, // Aliyun doesn't return version info for simple delete
                         'delete_marker' => false,
                         'delete_marker_version_id' => null,
@@ -833,13 +834,14 @@ class AliyunSimpleUpload extends SimpleUpload
             ]);
 
             return $result;
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('delete_objects_oss_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_count' => count($objectKeys),
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -877,64 +879,63 @@ class AliyunSimpleUpload extends SimpleUpload
 
             // Prepare copy options for metadata modification
             // In Aliyun OSS, modifying metadata is done through copyObject with REPLACE directive
-            $copyOptions = [
-                OssClient::OSS_HEADERS => [
-                    // Set metadata directive to REPLACE - ignore source metadata and use new metadata
-                    'x-oss-metadata-directive' => 'REPLACE',
-                ],
-            ];
+            $request = new Models\CopyObjectRequest(
+                bucket: $sdkConfig['bucket'],      // destination bucket (same as source)
+                key: $objectKey,                   // destination object (same as source)
+                sourceBucket: $sdkConfig['bucket'],
+                sourceKey: $objectKey,
+                // Set metadata directive to REPLACE - ignore source metadata and use new metadata
+                metadataDirective: 'REPLACE',
+                // 请求模型没有 Content-Language 字段，按原样作为请求头发送
+                options: isset($metadata['content_language']) ? ['headers' => ['Content-Language' => (string) $metadata['content_language']]] : null,
+            );
 
             // Set standard HTTP headers if provided
             if (isset($metadata['content_type'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Content-Type'] = $metadata['content_type'];
+                $request->contentType = (string) $metadata['content_type'];
             }
             if (isset($metadata['content_disposition'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Content-Disposition'] = $metadata['content_disposition'];
+                $request->contentDisposition = (string) $metadata['content_disposition'];
             }
             if (isset($metadata['content_encoding'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Content-Encoding'] = $metadata['content_encoding'];
-            }
-            if (isset($metadata['content_language'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Content-Language'] = $metadata['content_language'];
+                $request->contentEncoding = (string) $metadata['content_encoding'];
             }
             if (isset($metadata['cache_control'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Cache-Control'] = $metadata['cache_control'];
+                $request->cacheControl = (string) $metadata['cache_control'];
             }
             if (isset($metadata['expires'])) {
-                $copyOptions[OssClient::OSS_HEADERS]['Expires'] = $metadata['expires'];
+                $request->expires = (string) $metadata['expires'];
             }
 
-            // Set custom metadata (x-oss-meta-* headers)
+            // Set custom metadata (sent as x-oss-meta-* headers)
+            $customMeta = [];
             foreach ($metadata as $key => $value) {
                 // Skip standard HTTP headers
                 if (in_array($key, ['content_type', 'content_disposition', 'content_encoding', 'content_language', 'cache_control', 'expires'])) {
                     continue;
                 }
-                // Add custom metadata with x-oss-meta- prefix
-                $copyOptions[OssClient::OSS_HEADERS]['x-oss-meta-' . $key] = (string) $value;
+                $customMeta[$key] = (string) $value;
+            }
+            if ($customMeta !== []) {
+                $request->metadata = $customMeta;
             }
 
             // Execute copy object to same location with new metadata (metadata modification)
-            $ossClient->copyObject(
-                $sdkConfig['bucket'], // source bucket
-                $objectKey,           // source object
-                $sdkConfig['bucket'], // destination bucket (same as source)
-                $objectKey,           // destination object (same as source)
-                $copyOptions
-            );
+            $ossClient->copyObject($request);
 
             $this->sdkContainer->getLogger()->info('set_object_meta_success', [
                 'bucket' => $sdkConfig['bucket'],
                 'object_key' => $objectKey,
                 'metadata_count' => count($metadata),
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('set_object_meta_oss_error', [
                 'bucket' => $sdkConfig['bucket'] ?? 'unknown',
                 'object_key' => $objectKey,
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
             throw new CloudFileException('OSS SDK error: ' . $exception->getMessage(), 0, $exception);
         } catch (Throwable $exception) {
@@ -949,6 +950,10 @@ class AliyunSimpleUpload extends SimpleUpload
 
     /**
      * Create OSS client - using OSS SDK v2 approach.
+     *
+     * 使用阿里云新版 SDK（alibabacloud/oss-v2）。旧版 aliyuncs/oss-sdk-php 每个请求都新建并关闭 curl 句柄，
+     * 连同一个客户端内部都不复用连接，也没有注入入口。新版允许传入底层处理器：客户端随临时凭证每次新建，
+     * 连接层用进程内共用的 SharedHttpHandler，和 TOS 一样，不同凭证的请求复用同一批连接。签名默认 V4。
      */
     protected function createOssClient(array $config): OssClient
     {
@@ -959,17 +964,45 @@ class AliyunSimpleUpload extends SimpleUpload
         $region = $config['region'] ?? 'cn-hangzhou';
 
         // Use StaticCredentialsProvider to create credential provider (supports STS)
-        $provider = new StaticCredentialsProvider($accessKeyId, $accessKeySecret, $securityToken);
+        $ossConfig = OssConfig::loadDefault();
+        $ossConfig->setCredentialsProvider(new StaticCredentialsProvider($accessKeyId, $accessKeySecret, $securityToken));
+        $ossConfig->setEndpoint($endpoint);
+        $ossConfig->setRegion($region);
 
-        // OSS SDK v2 configuration
-        $ossConfig = [
-            'provider' => $provider,
-            'endpoint' => $endpoint,
-            'signatureVersion' => OssClient::OSS_SIGNATURE_VERSION_V4,
-            'region' => $region,
-        ];
+        return new OssClient($ossConfig, ['handler' => $this->ossHttpHandler()]);
+    }
 
-        return new OssClient($ossConfig);
+    /**
+     * OSS 客户端最底层的 HTTP 处理器，默认是进程内共用的连接层；隔离测试可替换成模拟处理器。
+     */
+    protected function ossHttpHandler(): callable
+    {
+        return SharedHttpHandler::get();
+    }
+
+    /**
+     * 从 SDK 的操作异常里取出服务端返回的错误（状态码、错误码、请求 ID），网络错误等没有时返回 null。
+     */
+    private function serviceError(Throwable $exception): ?ServiceException
+    {
+        for ($cause = $exception; $cause !== null; $cause = $cause->getPrevious()) {
+            if ($cause instanceof ServiceException) {
+                return $cause;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 列目录的修改时间沿用旧版 SDK 的格式：OSS 返回的原始 UTC 时间字符串，如 2026-12-07T04:22:02.000Z。
+     */
+    private function formatListTime(?DateTimeInterface $time): ?string
+    {
+        if ($time === null) {
+            return null;
+        }
+        $utc = (new \DateTimeImmutable('@' . $time->getTimestamp()))->setTimezone(new DateTimeZone('UTC'));
+        return $utc->format('Y-m-d\TH:i:s') . sprintf('.%03dZ', (int) $time->format('v'));
     }
 
     /**
@@ -991,13 +1024,11 @@ class AliyunSimpleUpload extends SimpleUpload
             $key = $dir . $uploadFile->getKeyPath();
             $filePath = $uploadFile->getRealPath();
 
-            // Set upload options
-            $options = [
-                OssClient::OSS_CONTENT_TYPE => $uploadFile->getMimeType() ?: 'application/octet-stream',
-            ];
-
-            // Use OSS SDK's uploadFile method for simple upload
-            $ossClient->uploadFile($bucket, $key, $filePath, $options);
+            // Use OSS SDK's putObjectFromFile method for simple upload
+            $ossClient->putObjectFromFile(
+                new Models\PutObjectRequest(bucket: $bucket, key: $key, contentType: $uploadFile->getMimeType() ?: 'application/octet-stream'),
+                $filePath
+            );
 
             $uploadFile->setKey($key);
 
@@ -1006,21 +1037,22 @@ class AliyunSimpleUpload extends SimpleUpload
                 'bucket' => $bucket,
                 'file_size' => $uploadFile->getSize(),
             ]);
-        } catch (OssException $exception) {
+        } catch (OperationException $exception) {
+            $service = $this->serviceError($exception);
             $this->sdkContainer->getLogger()->error('simple_upload_fail_sts', [
                 'key' => $key,
                 'bucket' => $sdkConfig['bucket'] ?? '',
                 'error' => $exception->getMessage(),
-                'error_code' => $exception->getErrorCode(),
-                'request_id' => $exception->getRequestId(),
+                'error_code' => $service?->getErrorCode(),
+                'request_id' => $service?->getRequestId(),
             ]);
 
             throw new CloudFileException(
                 sprintf(
                     'OSS STS simple upload failed: %s (ErrorCode: %s, RequestId: %s)',
                     $exception->getMessage(),
-                    $exception->getErrorCode(),
-                    $exception->getRequestId()
+                    $service?->getErrorCode(),
+                    $service?->getRequestId()
                 ),
                 0,
                 $exception
