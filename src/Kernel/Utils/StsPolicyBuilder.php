@@ -134,8 +134,9 @@ final class StsPolicyBuilder
     public function buildS3(string $bucket, string $dir, array $stsTypes): array
     {
         $bucketArn = "arn:aws:s3:::{$bucket}";
+        // 对象权限的资源必须是对象 ARN：桶 ARN 只匹配 ListBucket 等桶级操作，空目录时要用 "bucket/*"，否则读写都被拒绝
         $resource = $dir === ''
-            ? $bucketArn
+            ? "{$bucketArn}/*"
             : ["{$bucketArn}/{$dir}", "{$bucketArn}/{$dir}*"];
         $statements = [];
         foreach ($this->withDefaultType($stsTypes) as $stsType) {
@@ -153,7 +154,7 @@ final class StsPolicyBuilder
             if ($stsType === StsType::OBJECT_TAGGING) {
                 $this->appendStatement($statements, [
                     'Action' => ['s3:PutObjectTagging', 's3:DeleteObjectTagging'],
-                    'Resource' => $dir === '' ? "{$bucketArn}/*" : $resource,
+                    'Resource' => $resource,
                     'Effect' => 'Allow',
                 ]);
                 continue;
