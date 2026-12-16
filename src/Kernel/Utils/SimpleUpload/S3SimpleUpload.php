@@ -31,7 +31,8 @@ class S3SimpleUpload extends SimpleUpload
      */
     public function uploadObject(array $credential, UploadFile $uploadFile): void
     {
-        $this->sdkContainer->getLogger()->info('credential: ' . json_encode($credential, JSON_UNESCAPED_UNICODE));
+        // 凭证放进结构化上下文，由 sdk-base 的日志脱敏把密钥、令牌打码；拼进日志消息的文本不会被脱敏。
+        $this->sdkContainer->getLogger()->info('s3_upload_object_credential', ['credential' => $credential]);
 
         $credential = $this->normalizeCredential($this->unwrapTemporaryCredential($credential));
 
