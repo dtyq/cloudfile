@@ -35,13 +35,27 @@ class StsPolicyBuilderTest extends TestCase
     }
 
     /**
-     * 验证 S3 空目录仍覆盖整个 bucket 的对象资源。
+     * S3 空目录时对象权限覆盖整个 bucket 的对象（bucket/*）；桶 ARN 只用于列举，写成桶 ARN 会让读写对象全部被拒绝。
      */
-    public function testBuildS3PolicyKeepsLegacyEmptyDirectoryResource(): void
+    public function testBuildS3PolicyCoversAllObjectsForEmptyDirectory(): void
     {
-        $policy = (new StsPolicyBuilder())->buildS3('mock-bucket', '', []);
+        $policy = (new StsPolicyBuilder())->buildS3('mock-bucket', '', ['upload_objects', 'list_objects', 'del_objects']);
 
-        self::assertSame('arn:aws:s3:::mock-bucket', $policy['Statement'][0]['Resource']);
+        self::assertCount(3, $policy['Statement']);
+        self::assertContains('s3:GetObject', $policy['Statement'][0]['Action']);
+        self::assertSame('arn:aws:s3:::mock-bucket/*', $policy['Statement'][0]['Resource']);
+        self::assertSame('arn:aws:s3:::mock-bucket', $policy['Statement'][1]['Resource']);
+        self::assertSame('arn:aws:s3:::mock-bucket/*', $policy['Statement'][2]['Resource']);
+    }
+
+    /**
+     * S3 指定目录时同时覆盖目录标记本身和目录下的对象。
+     */
+    public function testBuildS3PolicyCoversDirectoryMarkerAndObjects(): void
+    {
+        $policy = (new StsPolicyBuilder())->buildS3('mock-bucket', 'mock-dir/', []);
+
+        self::assertSame(['arn:aws:s3:::mock-bucket/mock-dir/', 'arn:aws:s3:::mock-bucket/mock-dir/*'], $policy['Statement'][0]['Resource']);
     }
 
     /**
