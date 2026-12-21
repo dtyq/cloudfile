@@ -17,8 +17,13 @@ use Dtyq\CloudFile\Kernel\Struct\UploadFile;
 use Dtyq\CloudFile\Kernel\Utils\CurlHelper;
 use Dtyq\CloudFile\Kernel\Utils\EasyFileTools;
 use Dtyq\CloudFile\Kernel\Utils\MimeTypes;
+use Dtyq\CloudFile\Kernel\Utils\SharedHttpHandler;
 use Dtyq\CloudFile\Kernel\Utils\SimpleUpload;
 use Dtyq\SdkBase\SdkBase;
+use GuzzleHttp\Client as GuzzleClient;
+use GuzzleHttp\HandlerStack;
+use ReflectionException;
+use ReflectionProperty;
 use Throwable;
 use Tos\Exception\TosClientException;
 use Tos\Exception\TosServerException;
@@ -178,7 +183,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // 创建TOS官方SDK客户端
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // 构建文件路径
             $dir = '';
@@ -268,7 +273,7 @@ class TosSimpleUpload extends SimpleUpload
         $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
         // 创建TOS官方SDK客户端
-        $tosClient = new TosClient($sdkConfig);
+        $tosClient = $this->createTosClient($sdkConfig);
 
         // 计算分片信息
         $chunkUploadFile->calculateChunks();
@@ -376,7 +381,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Prepare list objects input
             $listInput = new ListObjectsInput($sdkConfig['bucket']);
@@ -483,7 +488,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Create delete object input
             $deleteInput = new DeleteObjectInput($sdkConfig['bucket'], $objectKey);
@@ -551,7 +556,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Set source bucket and key
             $sourceBucket = $options['source_bucket'] ?? $sdkConfig['bucket'];
@@ -660,7 +665,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Create head object input
             $headInput = new HeadObjectInput($sdkConfig['bucket'], $objectKey);
@@ -750,7 +755,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Determine content based on object type
             $content = '';
@@ -856,7 +861,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             // Set expiration time (default 1 hour)
             $expires = $options['expires'] ?? 3600;
@@ -1152,7 +1157,7 @@ class TosSimpleUpload extends SimpleUpload
             $sdkConfig = $this->convertCredentialToSdkConfig($credential);
 
             // Create TOS SDK client
-            $tosClient = new TosClient($sdkConfig);
+            $tosClient = $this->createTosClient($sdkConfig);
 
             $this->sdkContainer->getLogger()->info('TOS setHeadObjectByCredential request', [
                 'bucket' => $sdkConfig['bucket'],
@@ -1244,10 +1249,39 @@ class TosSimpleUpload extends SimpleUpload
 
     /**
      * 构造携带 STS 会话令牌的客户端，支持隔离测试注入。
+     *
+     * 客户端随凭证每次新建，连接不随它新建：SDK 自带的 HTTP 客户端保留全部选项和中间件，只把最底层的
+     * 处理器换成进程内共用的 SharedHttpHandler，不同凭证的请求复用同一批连接。
      */
     protected function createTosClient(array $config): TosClient
     {
-        return new TosClient($config);
+        $client = new TosClient($config);
+        $this->useSharedConnections($client);
+        return $client;
+    }
+
+    /**
+     * 把 TOS SDK 客户端的底层处理器换成进程内共用的处理器。
+     *
+     * TOS SDK（ve-tos-php-sdk 2.1.x）在构造函数里自建 Guzzle 客户端，没有提供注入入口，只能从私有属性
+     * `client` 取出它的 HandlerStack 再替换底层处理器。取不到时（SDK 升级改了实现）保持 SDK 自己的
+     * 连接，功能不受影响，只是不复用连接，并记一条警告。
+     */
+    private function useSharedConnections(TosClient $client): void
+    {
+        try {
+            $httpClient = (new ReflectionProperty(TosClient::class, 'client'))->getValue($client);
+            $stack = $httpClient instanceof GuzzleClient ? $httpClient->getConfig('handler') : null;
+        } catch (ReflectionException) {
+            $stack = null;
+        }
+        if (! $stack instanceof HandlerStack) {
+            $this->sdkContainer->getLogger()->warning('tos_shared_connections_unavailable', [
+                'reason' => 'TosClient no longer exposes a Guzzle HandlerStack in property "client"',
+            ]);
+            return;
+        }
+        $stack->setHandler(SharedHttpHandler::get());
     }
 
     /**
