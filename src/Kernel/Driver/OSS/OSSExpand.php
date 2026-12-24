@@ -40,6 +40,12 @@ use OSS\OssClient;
 
 class OSSExpand implements ExpandInterface, ObjectTaggingInterface
 {
+    /**
+     * SDK 默认声明接受 gzip。OSS 对较大的文本会按压缩方式响应，此时不返回 Content-Length 和 ETag，
+     * 所以读取大小和分片时要求返回原始内容。整个文件的下载不加，仍可压缩传输。
+     */
+    private const IDENTITY_ENCODING = ['Accept-Encoding' => 'identity'];
+
     private array $config;
 
     private OssClient $client;
@@ -139,14 +145,18 @@ class OSSExpand implements ExpandInterface, ObjectTaggingInterface
         try {
             // Get file metadata first with detailed error handling
             try {
-                $objectMeta = $this->client->getObjectMeta($this->bucket, $filePath);
-                $fileSize = (int) ($objectMeta['content-length'] ?? 0);
+                $fileSize = self::contentLength($this->headObject($filePath));
             } catch (OssException $e) {
                 throw ChunkDownloadException::createGetFileInfoFailed(
                     'OSS getObjectMeta failed: ' . $e->getMessage() . ' (Code: ' . $e->getErrorCode() . ')',
                     $filePath,
                     $e
                 );
+            }
+
+            // 大小未知不等于空文件：分开报错，避免把有内容的文件当成空文件处理。
+            if ($fileSize === null) {
+                throw ChunkDownloadException::createGetFileInfoFailed("OSS returned no content length: {$filePath}", $filePath);
             }
 
             if ($fileSize === 0) {
@@ -311,6 +321,8 @@ class OSSExpand implements ExpandInterface, ObjectTaggingInterface
             // 使用官方文档标准的Range下载方式
             $options = [
                 OssClient::OSS_RANGE => $rangeHeader,
+                // 分片按原始字节切分和校验，不能接受压缩后的内容
+                OssClient::OSS_HEADERS => self::IDENTITY_ENCODING,
             ];
 
             // 获取Range内容到内存
@@ -437,12 +449,25 @@ class OSSExpand implements ExpandInterface, ObjectTaggingInterface
         }
     }
 
+    private function headObject(string $path): array
+    {
+        return $this->client->getObjectMeta($this->bucket, $path, [OssClient::OSS_HEADERS => self::IDENTITY_ENCODING]) ?? [];
+    }
+
+    /**
+     * 响应没有给出长度时返回 null，不当成 0。
+     */
+    private static function contentLength(array $headers): ?int
+    {
+        return isset($headers['content-length']) ? (int) $headers['content-length'] : null;
+    }
+
     /**
      * @see https://www.alibabacloud.com/help/zh/oss/developer-reference/getobjectmeta
      */
     private function getMeta(string $path): FileMetadata
     {
-        $data = $this->client->getObjectMeta($this->bucket, $path);
+        $data = $this->headObject($path);
         $fileName = basename($path);
 
         return new FileMetadata(
@@ -450,7 +475,7 @@ class OSSExpand implements ExpandInterface, ObjectTaggingInterface
             $path,
             new FileAttributes(
                 $path,
-                (int) ($data['content-length'] ?? 0),
+                self::contentLength($data),
                 null,
                 (int) (new DateTime($data['last-modified']))->getTimestamp(),
                 $data['content-type'] ?? null

@@ -494,7 +494,8 @@ class AliyunSimpleUpload extends SimpleUpload
 
             // Format response
             $metadata = [
-                'content_length' => (int) ($objectMeta->contentLength ?? 0),
+                // 没有返回长度时是未知，不能记成 0
+                'content_length' => $objectMeta->contentLength,
                 'content_type' => $objectMeta->contentType ?? '',
                 'etag' => $objectMeta->etag ?? '',
                 'last_modified' => $objectMeta->lastModified?->getTimestamp(),
