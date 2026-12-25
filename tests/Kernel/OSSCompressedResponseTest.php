@@ -27,43 +27,46 @@ class OSSCompressedResponseTest extends TestCase
 {
     private const SIZE = 3000;
 
-    /** @var resource */
+    /** @var null|resource */
     private static $server;
 
     private static string $endpoint;
 
     private string $target;
 
+    private string $chunkDir;
+
     public static function setUpBeforeClass(): void
     {
-        $socket = stream_socket_server('tcp://127.0.0.1:0');
-        $address = stream_socket_get_name($socket, false);
-        fclose($socket);
-        self::$endpoint = 'http://' . $address;
-        self::$server = proc_open(
-            [PHP_BINARY, '-S', $address, __DIR__ . '/../Support/oss_compressing_server.php'],
-            [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
-            $pipes
-        );
-        for ($i = 0; $i < 100 && ! @fsockopen('127.0.0.1', (int) substr(strrchr($address, ':'), 1)); ++$i) {
-            usleep(20000);
+        // 端口先探测再交给 php -S，中间可能被别的进程占走，所以换端口重试；始终起不来就直接报错。
+        for ($attempt = 0; $attempt < 3; ++$attempt) {
+            if (self::startServer()) {
+                return;
+            }
+            self::stopServer();
         }
+        self::fail('The mock OSS server did not start');
     }
 
     public static function tearDownAfterClass(): void
     {
-        proc_terminate(self::$server);
-        proc_close(self::$server);
+        self::stopServer();
     }
 
     protected function setUp(): void
     {
         $this->target = (string) tempnam(sys_get_temp_dir(), 'cloudfile');
+        $this->chunkDir = sys_get_temp_dir() . '/cloudfile-chunks-' . uniqid();
     }
 
     protected function tearDown(): void
     {
         @unlink($this->target);
+        // 分片目录每个用例单独一份，用完删除，不在系统临时目录里留下东西
+        array_map('unlink', glob($this->chunkDir . '/*') ?: []);
+        if (is_dir($this->chunkDir)) {
+            rmdir($this->chunkDir);
+        }
     }
 
     public function testMetadataReportsRealSizeOfCompressibleObject(): void
@@ -108,6 +111,44 @@ class OSSCompressedResponseTest extends TestCase
         self::assertNull($this->head('unknown.txt')['content_length']);
     }
 
+    /**
+     * 启动一次模拟服务，返回它是否已经可以接受连接。
+     */
+    private static function startServer(): bool
+    {
+        $socket = stream_socket_server('tcp://127.0.0.1:0');
+        $address = (string) stream_socket_get_name($socket, false);
+        fclose($socket);
+        self::$endpoint = 'http://' . $address;
+        self::$server = proc_open(
+            [PHP_BINARY, '-S', $address, __DIR__ . '/../Support/oss_compressing_server.php'],
+            [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $pipes
+        );
+        $probe = stream_context_create(['http' => ['timeout' => 0.2]]);
+        for ($i = 0; $i < 100; ++$i) {
+            // 端口被别的进程占走时 php -S 会直接退出，不必等满
+            if (! is_resource(self::$server) || ! proc_get_status(self::$server)['running']) {
+                return false;
+            }
+            // 比对返回内容，确认应答的是这个模拟服务，而不是抢到同一端口的其他进程
+            if (@file_get_contents(self::$endpoint . '/text.txt', false, $probe) === self::body()) {
+                return true;
+            }
+            usleep(20000);
+        }
+        return false;
+    }
+
+    private static function stopServer(): void
+    {
+        if (is_resource(self::$server)) {
+            proc_terminate(self::$server);
+            proc_close(self::$server);
+        }
+        self::$server = null;
+    }
+
     private static function body(int $size = self::SIZE): string
     {
         return substr(str_repeat('0123456789', 250000), 0, $size);
@@ -122,7 +163,7 @@ class OSSCompressedResponseTest extends TestCase
     {
         return ChunkDownloadConfig::fromArray([
             'chunk_size' => 1024 * 1024, 'threshold' => $threshold, 'max_concurrency' => 1, 'max_retries' => 1,
-            'retry_delay' => 1, 'temp_dir' => sys_get_temp_dir() . '/cloudfile-chunks',
+            'retry_delay' => 1, 'temp_dir' => $this->chunkDir,
         ]);
     }
 
