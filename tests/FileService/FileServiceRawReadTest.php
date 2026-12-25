@@ -80,6 +80,23 @@ class FileServiceRawReadTest extends TestCase
     }
 
     /**
+     * 网关没有返回大小时是未知，不能当成空文件；明确返回 0 才是空文件。
+     */
+    public function testMetadataKeepsUnknownSizeApartFromEmptyFile(): void
+    {
+        $metadata = ['unknown.txt' => ['mime_type' => 'text/plain'], 'empty.txt' => ['file_size' => 0], 'text.txt' => ['file_size' => 17]];
+        $items = [];
+        foreach ($metadata as $path => $item) {
+            $items[] = ['name' => $path, 'file_path' => $path, 'metadata' => $item];
+        }
+        $sizes = [];
+        foreach ($this->filesystem([$this->response($items)])->getMetas(array_keys($metadata)) as $path => $meta) {
+            $sizes[$path] = $meta->getFileAttributes()->fileSize();
+        }
+        self::assertSame(['unknown.txt' => null, 'empty.txt' => 0, 'text.txt' => 17], $sizes);
+    }
+
+    /**
      * 公开读复用 SDK 编码，不因域名已缓存而拼出错误 key 或丢失图片参数。
      */
     public function testPublicReadsKeepEncodedKeysAndImageProcessing(): void

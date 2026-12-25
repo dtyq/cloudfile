@@ -73,7 +73,7 @@ class FileServiceExpand implements ExpandInterface, ObjectTaggingInterface
                 $item['file_path'],
                 new FileAttributes(
                     $item['file_path'],
-                    $item['metadata']['file_size'] ?? 0,
+                    $item['metadata']['file_size'] ?? null,
                     $item['metadata']['visibility'] ?? null,
                     $item['metadata']['last_modified'] ?? null,
                     $item['metadata']['mime_type'] ?? null,
